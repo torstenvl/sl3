@@ -1,6 +1,6 @@
 import 'dart:math' show pow;
 import 'package:flutter/material.dart';
-import 'paytbl.dart';
+import 'paycalc.dart';
 
 void main() {
   runApp(const PaySimulatorApp());
@@ -188,12 +188,7 @@ class PaySimulatorApp extends StatelessWidget {
         primarySwatch: Colors.blue,
         useMaterial3: true,
         checkboxTheme: CheckboxThemeData(
-          fillColor: WidgetStateProperty.resolveWith((states) {
-            if (states.contains(WidgetState.selected)) {
-              return Colors.yellow[100];
-            }
-            return Colors.yellow[50];
-          }),
+          fillColor: Colors.yellow[50];
           checkColor: WidgetStateProperty.all(Colors.black),
           side: const BorderSide(color: Colors.black, width: 1),
         ),
