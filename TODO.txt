@@ -1,0 +1,195 @@
+TODO.txt — Constraint validation implementation plan
+====================================================
+
+GOAL
+----
+Replace ad-hoc ??= auto-fill logic with a unified constraint validation
+system. Each field tracks what the user wants (userValue) and what is
+possible given all user values (derivedValue). The effective value
+displayed and passed to calcRetPay() is always the derivedValue.
+
+MODEL
+-----
+Each field has:
+  - userValue:   The last value the user explicitly chose. Null if never
+                 touched. NEVER clamped or overwritten by the validator.
+                 This is the platonic datum (analogous to text editor
+                 "desired column").
+  - derivedValue: What is actually possible given the full set of user
+                 values, with the most recent edit acting as the hard
+                 constraint. Computed by the validator on every edit.
+                 This is the instantiated datum (analogous to "actual
+                 column" clamped to line length).
+
+  effectiveValue = derivedValue (always; no branching between touched/
+  untouched fields)
+
+  When a constraint relaxes (user changes the constraining field),
+  derivedValue springs back toward userValue because userValue was
+  never modified — it was just blocked.
+
+VALIDATOR
+---------
+A deduplicated edit queue tracks the sequence of user edits, with each
+field appearing at most once. Re-editing a field removes its prior entry
+and appends a new one. Queue order is oldest-first (bottom) to newest
+(top).
+
+On every user edit:
+  1. Set the edited field's userValue to the new value.
+  2. Deduplicate the edit queue (remove any prior entry for this field)
+     and append the field to the end.
+  3. Starting from a baseline of all userValues, walk the queue oldest-
+     first. For each field in the queue:
+       a. Assert its userValue as a hard constraint (set derivedValue
+          = userValue for this field).
+       b. Propagate constraints to other fields by recomputing their
+          derivedValues as needed.
+     Because later queue entries override earlier propagation, the
+     most recently edited field's userValue — and its constraints —
+     wins conflicts.
+  4. Copy derivedValues to effectiveValues.
+  5. setState(); UI displays effectiveValue (= derivedValue) for each
+     field.
+
+EXAMPLE
+-------
+User sets pebd_user = 2020-01-01.
+User sets afadb_user = 2000-01-01.
+  → pebd_derived = 2000-01-01 (AFADB constrains: cannot have PEBD
+    after AFADB; time on active duty counts toward pay credit).
+User sets afadb_user = 2021-01-01.
+  → pebd_derived = 2020-01-01 (springs back to pebd_user; no longer
+    constrained).
+
+FIELDS TO TRACK (userValue / derivedValue pairs)
+-------------------------------------------------
+  - pebd          (DateTime?)
+  - afadb         (DateTime?)
+  - finalGrade    (String?)
+  - previousGrade (String?)
+  - dateOfRank    (DateTime?)
+  - retirementDate(DateTime?)
+  - retirementSystem (String)
+  - gradeReducedForConduct (bool)
+  - isSeniorEnlisted (bool)
+
+CONSTRAINT RULES (initial set, to be expanded)
+-----------------------------------------------
+1. PEBD >= AFADB  (pay entry base date cannot precede active duty
+   adj base date; time on active duty counts toward pay credit)
+   - If afadb_user > pebd_user: pebd_derived = afadb_user
+   - If pebd_user >= afadb_user: pebd_derived = pebd_user
+
+2. AFADB <= PEBD  (reverse direction)
+   - If pebd_user < afadb_user: afadb_derived = pebd_user
+   - If afadb_user <= pebd_user: afadb_derived = afadb_user
+
+3. Grade -> Previous Grade auto-fill (UI affordance, NOT a constraint)
+   - If previousGrade_user is null: previousGrade_derived = inferPreviousGrade(grade)
+   - If previousGrade_user is set: previousGrade_derived = previousGrade_user
+   - This is a convenience default, not a business rule constraint.
+
+4. Conduct checkbox -> effective retired grade
+   - If checked: retiredGrade = previousGrade (effective)
+   - If unchecked: retiredGrade = finalGrade (effective)
+
+5. Enlisted previous grade higher than final grade -> conduct checkbox
+   Per 10 U.S.C. 1370(f)(2)(A): a member reduced in grade as a result
+   of court-martial, NJP, or administrative action (and not subsequently
+   promoted to a higher enlisted grade or appointed to commissioned/
+   warrant grade) retires in the reduced grade.
+   - If finalGrade and previousGrade are both enlisted (E1-E9) and
+     previousGrade is higher than finalGrade: flag
+     gradeReducedForConduct as a derived inference.
+   - This is a soft inference, not a hard set — the user can uncheck
+     it if the reduction was followed by subsequent promotion.
+
+6. Enlisted final grade with officer previous grade -> High-3 pay base
+   restriction per 10 U.S.C. 1370(e)
+   - If finalGrade is enlisted (E1-E9) and previousGrade is officer
+     (O/W grades), officer grade pay cannot be included in the High-36
+     average. The pay base must exclude any months served at officer
+     pay grades.
+   - This is a constraint on calcRetPay's High-3 computation, not on
+     the UI field values themselves.
+   - NOTE: Navy/Marine Corps enlisted members have a two-stage
+     retirement (transfer to FMCR, then later to retired list). There
+     appears to be no analogous pay base restriction at the second
+     stage — potentially preferential treatment. Worth researching.
+
+ 7. Auto BRS switch
+   - If retirementSystem_user is null AND both pebd and afabd are
+     on/after 2018-01-01: retirementSystem_derived = 'brs'
+   - If retirementSystem_user is set: retirementSystem_derived = retirementSystem_user
+
+ 8. E9 -> Senior Enlisted Advisor checkbox visibility
+   - If finalGrade_derived != 'E9': isSeniorEnlisted_derived = false
+
+IMPLEMENTATION STEPS
+--------------------
+1. Define a data class holding all userValues and all derivedValues.
+   Consider naming: RetirementInput (userValues) and RetirementDerived.
+
+2. Write the validator function:
+   RetirementDerived validate(RetirementInput input, List<String> editQueue)
+   - Takes the full userValue set and the deduplicated edit queue.
+   - Starting from a baseline of input.userValues, walks the queue
+     oldest-first. Each field in the queue asserts its userValue as
+     hard and propagates constraints to other fields' derivedValues.
+     Later queue entries can override earlier propagation.
+   - Returns the full derivedValue set.
+   - userValues are never modified in the input — they are the
+     persistent source of truth for what the user wants.
+
+3. Refactor _RetirementCalculatorScreenState:
+   - Replace individual field variables (e.g., _pebd, _afadb, _finalGrade)
+     with the userValue/derivedValue data structures.
+   - Add a `List<String> _editQueue` to track edit order.
+   - Each field's onChanged handler:
+       a. Sets its userValue.
+       b. Deduplicates the edit queue (remove prior entry for this field)
+          and appends the field name.
+       c. Calls validate() with the queue.
+       d. setState() with new derivedValues.
+   - UI reads effectiveValue (= derivedValue) for display.
+
+4. Refactor _resetAll():
+   - Clear all userValues to null/default.
+   - Clear the edit queue.
+   - Re-run validate() to produce fresh derivedValues.
+   - NOTE: Deconflict with future persistent profiles feature. When
+     profiles are implemented, stable user data (afadb, pebd, current
+     and previous grade) should normally be retained across resets.
+     Long-press on reset button brings up a detailed menu:
+     - Guest Mode: temporarily resets all (does not modify the
+       persistent profile; session-only)
+     - Reset: clears transient fields only (retirement date, conduct
+       checkbox, etc.)
+     - Reset All: clears user data from the profile entirely
+     - Cancel
+
+5. Update calcRetPay() call to use effectiveValues (derivedValues).
+
+6. Preserve existing UI behaviors:
+   - TERA default for blank PEBD/AFADB date pickers (today minus 15 years).
+   - Reset button (full-width TextButton.icon, no confirmation).
+   - DropdownMenu ValueKey(value) reset trick.
+   - _userSelectedSystem logic absorbed into retirementSystem_user
+     (null = not manually selected).
+
+7. Test the spring-back behavior:
+   - Set PEBD, set AFADB to conflicting value, change AFADB back,
+     verify PEBD springs back to user value.
+   - Set Grade, verify Previous Grade auto-fills; manually set
+     Previous Grade, change Grade, verify Previous Grade persists.
+
+OPEN QUESTIONS
+--------------
+- Should the UI visually distinguish user-set values from derived
+  (auto-filled) values? (e.g., different text color or italic for
+  derived values that differ from user values)
+- How to handle constraints that can't be resolved by clamping
+  (e.g., Date of Rank before PEBD — is that a clamp or a warning?)
+- Should retirementDate constrain pebd/afadb (must be before
+  retirement) or is that a validation warning only?
